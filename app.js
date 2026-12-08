@@ -2,7 +2,7 @@
 'use strict';
 const $ = s => document.querySelector(s);
 const COLORS = ['#1240e0','#e0243a','#11a36b','#ff7a1a','#8a3ffc','#0aa1c2','#b8860b','#d6337f','#4d5b7c','#2f9e44'];
-const MODELS = ['claude-sonnet-4-5-20250929','claude-sonnet-5-5','claude-haiku-4-5-20251001','gemini-2.5-flash'];
+const MODELS = ['claude-sonnet-4-5-20250929','claude-sonnet-5-5','claude-haiku-4-5-20251001','gemini-2.5-flash','qwen3.5-4b-32k-fast'];
 
 /* ---------- réglages ---------- */
 const S = {
@@ -246,7 +246,9 @@ async function process(id){
     }
     if (m.stage === 'summary'){
       status(m, 'Rédaction du résumé…');
-      m.summary = await summarize(m); m.stage = 'done'; await saveMeeting(m);
+      try{ m.summary = await summarize(m); m.stage = 'done'; m.noai = false; }
+      catch(e){ if (!e.noai) throw e; m.noai = true; m.msg = ''; m.stage = 'done'; }
+      await saveMeeting(m);
     }
   }catch(e){
     const m = await get('meetings', id);
@@ -277,6 +279,7 @@ async function summarize(m){
       if (txt) return String(txt).trim();
     }catch(e){ last = e; if (e.status === 401 || e.status === 402 || e.status === 403) break; }
   }
+  if (last && /access/i.test(last.message)){ const e = new Error('NOAI'); e.noai = true; throw e; }
   throw new Error('Transcription prête, mais le résumé n\'a pas pu être créé (' + (last ? last.message : 'réponse vide') + '). Touchez « Réessayer » ou « Copier pour Claude ».');
 }
 
@@ -333,7 +336,9 @@ function renderDetail(m){
       el.textContent = h ? h[1].replace(/\*\*/g,'') : line.replace(/\*\*/g,'');
       S1.append(el);
     }
-  } else S1.textContent = m.utt ? 'Le résumé n\'est pas encore prêt.' : 'Le résumé apparaîtra ici après la transcription.';
+  } else if (m.noai) claudeBox(m, S1);
+  else S1.textContent = m.utt ? 'Le résumé n\'est pas encore prêt.' : 'Le résumé apparaîtra ici après la transcription.';
+  if (m.summary && m.utt){ const r = document.createElement('p'); const b = btn('Refaire le résumé avec Claude', () => { m.summary = ''; m.noai = true; renderDetail(m); }); r.append(b); S1.append(r); }
   // transcription
   const T = $('#t-tr'); T.textContent = '';
   if (!m.utt) T.textContent = 'La transcription apparaîtra ici.';
@@ -362,6 +367,23 @@ $('#saveSpk').onclick = async () => {
   document.querySelectorAll('#spkList input').forEach(i => { m.speakers[i.dataset.s] = i.value.trim(); });
   m.stage = 'summary'; m.summary = ''; await saveMeeting(m); tab = 'sum'; renderDetail(m); process(m.id);
 };
+function claudeBox(m, box){
+  const p1 = document.createElement('p'); p1.style.marginTop = '0';
+  p1.textContent = 'Votre compte AssemblyAI gratuit ne fait pas le résumé automatique. Claude peut le faire en deux gestes :';
+  const a = document.createElement('a'); a.className = 'btn'; a.href = 'https://claude.ai/new'; a.target = '_blank'; a.rel = 'noopener';
+  a.textContent = '1. Copier la réunion et ouvrir Claude';
+  a.style.cssText = 'display:inline-flex;align-items:center;background:var(--blue);color:#fff;border-color:var(--blue);text-decoration:none;font-weight:600';
+  a.onclick = () => { const t = prompt(m); try{ navigator.clipboard.writeText(t).catch(()=>{}); }catch{} };
+  const p2 = document.createElement('p'); p2.className = 'hint'; p2.textContent = 'Dans Claude, appuyez longuement dans la zone de message, choisissez « Coller », puis envoyez. Copiez ensuite la réponse de Claude.';
+  const lab = document.createElement('label'); lab.textContent = '2. Collez ici le compte rendu de Claude'; lab.htmlFor = 'pasteSum';
+  const ta = document.createElement('textarea'); ta.id = 'pasteSum'; ta.rows = 6; ta.placeholder = 'Appuyez longuement ici puis « Coller »';
+  const ok = btn('Enregistrer le compte rendu', async () => {
+    const v = ta.value.trim(); if (!v) return alertBox('Collez d\'abord la réponse de Claude.');
+    const x = await get('meetings', m.id); x.summary = v; x.noai = false; x.error = ''; x.stage = 'done'; await saveMeeting(x); alertBox('Compte rendu enregistré', true);
+  }, true);
+  const r = document.createElement('p'); r.append(ok);
+  box.append(p1, a, p2, lab, ta, r);
+}
 function fullText(m){
   return m.title + '\n' + dateFr(m.date) + (m.duration ? ' · ' + fmt(m.duration) : '') + '\n\n' +
     'COMPTE RENDU\n' + (m.summary || '(pas encore de résumé)') + '\n\nTRANSCRIPTION\n' + transcriptText(m) + '\n';
