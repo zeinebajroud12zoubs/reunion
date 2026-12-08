@@ -1,0 +1,401 @@
+{
+'use strict';
+const $ = s => document.querySelector(s);
+const COLORS = ['#1240e0','#e0243a','#11a36b','#ff7a1a','#8a3ffc','#0aa1c2','#b8860b','#d6337f','#4d5b7c','#2f9e44'];
+const MODELS = ['claude-sonnet-5-5','claude-sonnet-4-5-20250929','gpt-5-mini'];
+
+/* ---------- réglages ---------- */
+const S = {
+  get(k, d=''){ try{ return localStorage.getItem('reu.'+k) ?? d }catch{ return d } },
+  set(k, v){ try{ localStorage.setItem('reu.'+k, v) }catch{} }
+};
+const api = () => S.get('region','us') === 'eu' ? 'https://api.eu.assemblyai.com' : 'https://api.assemblyai.com';
+const gw  = () => S.get('region','us') === 'eu' ? 'https://llm-gateway.eu.assemblyai.com' : 'https://llm-gateway.assemblyai.com';
+
+/* ---------- IndexedDB ---------- */
+let dbp;
+function db(){
+  return dbp ||= new Promise((res, rej) => {
+    const r = indexedDB.open('reunion', 1);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      d.createObjectStore('meetings', {keyPath:'id'});
+      d.createObjectStore('audio');
+      d.createObjectStore('chunks', {autoIncrement:true});
+    };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function tx(store, mode, fn){
+  const d = await db();
+  return new Promise((res, rej) => {
+    const t = d.transaction(store, mode), st = t.objectStore(store);
+    let out; const r = fn(st);
+    if (r) r.onsuccess = () => { out = r.result };
+    t.oncomplete = () => res(out);
+    t.onerror = () => rej(t.error);
+    t.onabort = () => rej(t.error || new Error('Stockage plein ?'));
+  });
+}
+const put = (store, val, key) => tx(store, 'readwrite', st => st.put(val, key));
+const get = (store, key) => tx(store, 'readonly', st => st.get(key));
+const del = (store, key) => tx(store, 'readwrite', st => st.delete(key));
+const all = store => tx(store, 'readonly', st => st.getAll());
+const clear = store => tx(store, 'readwrite', st => st.clear());
+
+async function saveMeeting(m){ await put('meetings', m); if (cur && cur.id === m.id) renderDetail(m); }
+
+/* ---------- navigation ---------- */
+let cur = null;
+function show(v){
+  document.querySelectorAll('.view').forEach(e => e.classList.toggle('on', e.id === 'v-'+v));
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.v === v || (v==='detail' && b.dataset.v==='list')));
+  if (v === 'list') renderList();
+  if (v !== 'detail') cur = null;
+  scrollTo(0,0);
+}
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.dataset.v));
+$('#backBtn').onclick = () => show('list');
+
+const fmt = ms => { const s = Math.floor(ms/1000), h = Math.floor(s/3600), m = Math.floor(s/60)%60, x = s%60;
+  return (h ? h+':' : '') + String(m).padStart(2,'0') + ':' + String(x).padStart(2,'0'); };
+const dateFr = t => new Date(t).toLocaleString('fr-FR', {weekday:'short', day:'numeric', month:'short', hour:'2-digit', minute:'2-digit'});
+
+/* ---------- enregistrement ---------- */
+let rec = null; // {mr, stream, ctx, start, paused, pausedMs, pauseAt, id, mime, raf, lock}
+function pickMime(){
+  const c = ['audio/webm;codecs=opus','audio/mp4','audio/webm','audio/ogg;codecs=opus'];
+  for (const m of c) if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) return m;
+  return '';
+}
+async function wake(){
+  try{ if ('wakeLock' in navigator && rec) rec.lock = await navigator.wakeLock.request('screen'); }catch{}
+}
+document.addEventListener('visibilitychange', () => {
+  if (rec && document.visibilityState === 'visible') wake();
+});
+
+$('#recBtn').onclick = async () => {
+  if (rec) return stopRec();
+  if (!window.MediaRecorder || !navigator.mediaDevices) return alertBox('Ce navigateur ne permet pas d\'enregistrer. Utilisez Safari (iPhone) ou Chrome (Android).');
+  let stream;
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:true, autoGainControl:true}});
+  }catch(e){
+    return alertBox('Le micro est refusé. Autorisez le micro pour cette application dans les réglages du téléphone, puis réessayez.');
+  }
+  const mime = pickMime();
+  const mr = new MediaRecorder(stream, mime ? {mimeType:mime, audioBitsPerSecond:48000} : {});
+  const id = 'r' + Date.now();
+  rec = {mr, stream, id, mime: mr.mimeType || mime || 'audio/webm', start: Date.now(), pausedMs:0, pauseAt:0};
+  S.set('pending', JSON.stringify({id, mime: rec.mime, title: $('#title').value.trim(), start: rec.start}));
+  mr.ondataavailable = e => { if (e.data && e.data.size) put('chunks', {id, blob:e.data}).catch(()=>{}); };
+  mr.onstop = () => finishRec();
+  stream.getAudioTracks()[0].onended = () => { if (rec) { alertBox('Le micro a été coupé par le téléphone. L\'enregistrement est sauvegardé jusqu\'ici.'); stopRec(); } };
+  mr.start(5000);
+  // niveau sonore
+  try{
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const an = ctx.createAnalyser(); an.fftSize = 512;
+    ctx.createMediaStreamSource(stream).connect(an);
+    const buf = new Uint8Array(an.fftSize);
+    rec.ctx = ctx;
+    const tick = () => {
+      if (!rec) return;
+      an.getByteTimeDomainData(buf);
+      let p = 0; for (const v of buf) p = Math.max(p, Math.abs(v-128));
+      $('#lvl').style.width = Math.min(100, p*2) + '%';
+      $('#timer').textContent = fmt(elapsed());
+      rec.raf = requestAnimationFrame(tick);
+    };
+    tick();
+  }catch{}
+  rec.timerInt = setInterval(() => { if (rec) $('#timer').textContent = fmt(elapsed()); }, 500);
+  wake();
+  $('#recBtn').textContent = 'Terminer'; $('#recBtn').classList.add('live');
+  $('#pauseBtn').hidden = false; $('#cancelBtn').hidden = false; $('#pauseBtn').textContent = 'Pause';
+  $('#recover').hidden = true;
+};
+function elapsed(){ if (!rec) return 0; const now = rec.pauseAt || Date.now(); return now - rec.start - rec.pausedMs; }
+$('#pauseBtn').onclick = () => {
+  if (!rec) return;
+  if (rec.mr.state === 'recording'){ rec.mr.pause(); rec.pauseAt = Date.now(); $('#pauseBtn').textContent = 'Reprendre'; $('#recBtn').classList.remove('live'); }
+  else if (rec.mr.state === 'paused'){ rec.mr.resume(); rec.pausedMs += Date.now() - rec.pauseAt; rec.pauseAt = 0; $('#pauseBtn').textContent = 'Pause'; $('#recBtn').classList.add('live'); }
+};
+let cancelArm = 0;
+$('#cancelBtn').onclick = () => {
+  if (!rec) return;
+  if (Date.now() - cancelArm > 4000){ cancelArm = Date.now(); $('#cancelBtn').textContent = 'Toucher encore pour annuler'; setTimeout(()=>{ $('#cancelBtn').textContent='Annuler' }, 4000); return; }
+  rec.cancel = true; stopRec();
+};
+function stopRec(){
+  if (!rec) return;
+  rec.duration = elapsed();
+  try{ if (rec.mr.state !== 'inactive') rec.mr.stop(); else finishRec(); }catch{ finishRec(); }
+}
+async function finishRec(){
+  const r = rec; if (!r || r.done) return; r.done = true;
+  rec = null;
+  cancelAnimationFrame(r.raf); clearInterval(r.timerInt);
+  r.stream.getTracks().forEach(t => t.stop());
+  try{ r.ctx && r.ctx.close() }catch{}
+  try{ r.lock && r.lock.release() }catch{}
+  $('#recBtn').textContent = 'Démarrer'; $('#recBtn').classList.remove('live');
+  $('#pauseBtn').hidden = true; $('#cancelBtn').hidden = true; $('#cancelBtn').textContent = 'Annuler';
+  $('#timer').textContent = '00:00'; $('#lvl').style.width = '0';
+  await new Promise(s => setTimeout(s, 300)); // laisse le dernier morceau s'écrire
+  if (r.cancel){ await clear('chunks'); S.set('pending',''); return; }
+  await assemble({id:r.id, mime:r.mime, title:$('#title').value.trim(), start:r.start, duration:r.duration});
+  $('#title').value = '';
+}
+async function assemble(p){
+  const chunks = (await all('chunks')).filter(c => c.id === p.id).map(c => c.blob);
+  if (!chunks.length){ await clear('chunks'); S.set('pending',''); return alertBox('Aucun son n\'a été enregistré.'); }
+  const blob = new Blob(chunks, {type: p.mime.split(';')[0]});
+  const m = {id:p.id, title: p.title || 'Réunion du ' + dateFr(p.start), date:p.start, duration:p.duration || 0, mime: blob.type, size: blob.size, stage:'upload', speakers:{}};
+  await put('audio', blob, m.id);
+  await put('meetings', m);
+  await clear('chunks'); S.set('pending','');
+  openMeeting(m.id);
+  process(m.id);
+}
+
+/* reprise après fermeture */
+async function checkRecover(){
+  const p = S.get('pending'); if (!p) return;
+  const chunks = await all('chunks');
+  if (!chunks.length){ S.set('pending',''); return; }
+  $('#recover').hidden = false;
+  $('#recoverBtn').onclick = async () => { $('#recover').hidden = true; const o = JSON.parse(p); await assemble({...o, duration:0}); };
+  $('#dropBtn').onclick = async () => { $('#recover').hidden = true; await clear('chunks'); S.set('pending',''); };
+}
+
+/* import */
+$('#importBtn').onclick = () => $('#file').click();
+$('#file').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  const id = 'f' + Date.now();
+  const m = {id, title: $('#title').value.trim() || f.name.replace(/\.[^.]+$/, ''), date: f.lastModified || Date.now(), duration:0, mime: f.type, size: f.size, stage:'upload', speakers:{}};
+  await put('audio', f, id); await put('meetings', m);
+  $('#title').value = ''; e.target.value = '';
+  openMeeting(id); process(id);
+};
+
+/* ---------- AssemblyAI ---------- */
+async function call(url, opts = {}){
+  const key = S.get('key');
+  if (!key) throw new Error('Clé API manquante : ajoutez-la dans Réglages.');
+  let r;
+  try{ r = await fetch(url, {...opts, headers:{authorization:key, ...(opts.headers||{})}}); }
+  catch(e){ throw new Error('Pas de connexion Internet (ou service injoignable). Réessayez quand le réseau revient.'); }
+  let body = null; try{ body = await r.json() }catch{}
+  if (!r.ok){
+    const msg = (body && (body.error || body.message || (body.error && body.error.message))) || ('Erreur ' + r.status);
+    const err = new Error(r.status === 401 ? 'Clé API refusée. Vérifiez-la dans Réglages.' : String(typeof msg === 'object' ? JSON.stringify(msg) : msg));
+    err.status = r.status; throw err;
+  }
+  return body;
+}
+const running = new Set();
+async function process(id){
+  if (running.has(id)) return; running.add(id);
+  try{
+    let m = await get('meetings', id);
+    if (!m) return;
+    m.error = ''; await saveMeeting(m);
+    if (m.stage === 'upload'){
+      status(m, 'Envoi de l\'audio…');
+      const blob = await get('audio', id);
+      const up = await call(api() + '/v2/upload', {method:'POST', body: blob, headers:{'content-type':'application/octet-stream'}});
+      m.uploadUrl = up.upload_url; m.stage = 'submit'; await saveMeeting(m);
+    }
+    if (m.stage === 'submit'){
+      status(m, 'Démarrage de la transcription…');
+      const lang = S.get('lang','fr'), n = parseInt(S.get('nspk',''), 10);
+      const body = {audio_url: m.uploadUrl, speaker_labels: true, punctuate: true, format_text: true};
+      if (lang === 'auto') body.language_detection = true; else body.language_code = lang;
+      if (n > 1) body.speakers_expected = n;
+      let t;
+      try{ t = await call(api() + '/v2/transcript', {method:'POST', body: JSON.stringify(body), headers:{'content-type':'application/json'}}); }
+      catch(e){
+        if (e.status !== 400) throw e;
+        delete body.speakers_expected; delete body.language_code; body.language_detection = true;
+        t = await call(api() + '/v2/transcript', {method:'POST', body: JSON.stringify(body), headers:{'content-type':'application/json'}});
+      }
+      m.tid = t.id; m.stage = 'poll'; await saveMeeting(m);
+    }
+    if (m.stage === 'poll'){
+      const t0 = Date.now();
+      for (;;){
+        const t = await call(api() + '/v2/transcript/' + m.tid);
+        if (t.status === 'completed'){
+          m.utt = (t.utterances && t.utterances.length ? t.utterances : [{speaker:'A', start:0, end:0, text:t.text || ''}])
+            .map(u => ({s:u.speaker, a:u.start, b:u.end, t:u.text}));
+          if (!m.duration && t.audio_duration) m.duration = t.audio_duration * 1000;
+          for (const u of m.utt) if (!(u.s in m.speakers)) m.speakers[u.s] = '';
+          m.stage = 'summary'; await saveMeeting(m); break;
+        }
+        if (t.status === 'error') throw new Error('Transcription impossible : ' + (t.error || 'erreur inconnue'));
+        status(m, 'Transcription en cours… (' + fmt(Date.now() - t0) + ') Vous pouvez quitter cet écran, elle continue.');
+        await new Promise(s => setTimeout(s, 5000));
+      }
+    }
+    if (m.stage === 'summary'){
+      status(m, 'Rédaction du résumé…');
+      m.summary = await summarize(m); m.stage = 'done'; await saveMeeting(m);
+    }
+  }catch(e){
+    const m = await get('meetings', id);
+    if (m){ m.error = e.message || String(e); await saveMeeting(m); }
+  }finally{ running.delete(id); }
+}
+function status(m, txt){ m.msg = txt; if (cur && cur.id === m.id) renderDetail(m); }
+const name = (m, s) => (m.speakers && m.speakers[s]) || ('Intervenant ' + s);
+function transcriptText(m){ return (m.utt||[]).map(u => '[' + fmt(u.a) + '] ' + name(m, u.s) + ' : ' + u.t).join('\n'); }
+function prompt(m){
+  return 'Tu es un assistant qui rédige des comptes rendus de réunion professionnels, en français.\n' +
+  'Voici la transcription d\'une réunion intitulée « ' + m.title + ' » (' + dateFr(m.date) + '). Les intervenants sont identifiés par leur voix ; ' +
+  'certains noms peuvent être génériques (« Intervenant A »). Si un intervenant se présente ou est appelé par son prénom, indique-le entre parenthèses.\n\n' +
+  'Rédige le compte rendu en texte simple, avec exactement ces rubriques, chacune sur une ligne commençant par « ## » :\n' +
+  '## En bref (3 à 5 phrases)\n## Points abordés (liste à puces « - »)\n## Décisions prises\n## Actions à mener (« - Qui : quoi — échéance » si mentionnée)\n## Questions en suspens\n' +
+  'N\'invente rien : si une rubrique est vide, écris « Aucune ». Pas de gras, pas de tableau.\n\nTRANSCRIPTION :\n' + transcriptText(m);
+}
+async function summarize(m){
+  let last;
+  for (const model of MODELS){
+    try{
+      const r = await call(gw() + '/v1/chat/completions', {method:'POST', headers:{'content-type':'application/json'},
+        body: JSON.stringify({model, messages:[{role:'user', content: prompt(m)}], max_tokens: 2500})});
+      const txt = r && r.choices && r.choices[0] && r.choices[0].message && r.choices[0].message.content;
+      if (txt) return String(txt).trim();
+    }catch(e){ last = e; if (e.status === 401) break; }
+  }
+  throw new Error('Transcription prête, mais le résumé n\'a pas pu être créé (' + (last ? last.message : 'réponse vide') + '). Touchez « Réessayer » ou « Copier pour Claude ».');
+}
+
+/* ---------- écrans ---------- */
+async function renderList(){
+  const ms = (await all('meetings')).sort((a,b) => b.date - a.date);
+  const L = $('#list'); L.textContent = '';
+  if (!ms.length){ L.innerHTML = '<p class="hint">Aucune réunion pour l\'instant. Lancez un enregistrement depuis l\'onglet « Enregistrer ».</p>'; return; }
+  for (const m of ms){
+    const b = document.createElement('button'); b.className = 'card';
+    const t = document.createElement('div'); t.className = 't'; t.textContent = m.title;
+    const s = document.createElement('div'); s.className = 's';
+    s.textContent = dateFr(m.date) + (m.duration ? ' · ' + fmt(m.duration) : '') + ' · ' + (m.error ? 'À reprendre' : m.stage === 'done' ? 'Terminé' : 'En cours…');
+    b.append(t, s); b.onclick = () => openMeeting(m.id); L.append(b);
+  }
+}
+async function openMeeting(id){
+  const m = await get('meetings', id); if (!m) return;
+  show('detail'); cur = m; renderDetail(m);
+}
+let tab = 'sum';
+document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => { tab = b.dataset.tab; cur && renderDetail(cur); });
+function btn(label, fn, primary){ const b = document.createElement('button'); b.textContent = label; if (primary) b.className = 'primary'; b.onclick = fn; return b; }
+function renderDetail(m){
+  cur = m;
+  $('#dTitle').textContent = m.title;
+  $('#dMeta').textContent = dateFr(m.date) + (m.duration ? ' · durée ' + fmt(m.duration) : '') + (m.utt ? ' · ' + Object.keys(m.speakers).length + ' voix détectée(s)' : '');
+  const st = $('#dStatus');
+  if (m.error){ st.hidden = false; st.className = 'status err'; st.textContent = m.error; }
+  else if (m.stage !== 'done'){ st.hidden = false; st.className = 'status'; st.textContent = m.msg || 'En attente…'; }
+  else st.hidden = true;
+  const A = $('#dActions'); A.textContent = '';
+  if (m.error) A.append(btn('Réessayer', () => process(m.id), true));
+  if (m.utt){
+    A.append(btn('Copier', () => copy(fullText(m))));
+    if (navigator.share) A.append(btn('Partager', () => navigator.share({title:m.title, text: fullText(m)}).catch(()=>{})));
+    A.append(btn('Télécharger (.txt)', () => dl(new Blob([fullText(m)], {type:'text/plain;charset=utf-8'}), safe(m.title) + '.txt')));
+    A.append(btn('Copier pour Claude', () => copy(prompt(m))));
+  }
+  A.append(btn('Audio', async () => { const b = await get('audio', m.id); if (b) dl(b, safe(m.title) + ext(b.type)); }));
+  let armed = 0;
+  const d = btn('Supprimer', async () => {
+    if (Date.now() - armed > 4000){ armed = Date.now(); d.textContent = 'Confirmer la suppression'; return; }
+    await del('meetings', m.id); await del('audio', m.id); show('list');
+  }); A.append(d);
+  document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+  $('#t-sum').hidden = tab !== 'sum'; $('#t-tr').hidden = tab !== 'tr'; $('#t-spk').hidden = tab !== 'spk';
+  // résumé
+  const S1 = $('#t-sum'); S1.textContent = '';
+  if (m.summary){
+    for (const line of m.summary.split('\n')){
+      const h = line.match(/^#{1,4}\s*(.*)$/);
+      const el = document.createElement(h ? 'h3' : 'div');
+      el.textContent = h ? h[1].replace(/\*\*/g,'') : line.replace(/\*\*/g,'');
+      S1.append(el);
+    }
+  } else S1.textContent = m.utt ? 'Le résumé n\'est pas encore prêt.' : 'Le résumé apparaîtra ici après la transcription.';
+  // transcription
+  const T = $('#t-tr'); T.textContent = '';
+  if (!m.utt) T.textContent = 'La transcription apparaîtra ici.';
+  const keys = Object.keys(m.speakers || {});
+  for (const u of m.utt || []){
+    const p = document.createElement('p'); p.className = 'utt';
+    const tm = document.createElement('time'); tm.textContent = fmt(u.a);
+    const b = document.createElement('b'); b.textContent = name(m, u.s) + ' :'; b.style.color = COLORS[keys.indexOf(u.s) % COLORS.length];
+    p.append(tm, b, document.createTextNode(' ' + u.t)); T.append(p);
+  }
+  // intervenants
+  const K = $('#spkList'); K.textContent = '';
+  for (const [i, s] of keys.entries()){
+    const dot = document.createElement('span'); dot.className = 'dot'; dot.style.background = COLORS[i % COLORS.length];
+    const inp = document.createElement('input'); inp.value = m.speakers[s] || ''; inp.placeholder = 'Intervenant ' + s; inp.dataset.s = s;
+    const first = (m.utt.find(u => u.s === s) || {}).t || '';
+    inp.title = first; inp.setAttribute('aria-label', 'Nom de l\'intervenant ' + s);
+    const hint = document.createElement('div'); hint.className = 'hint'; hint.style.gridColumn = '2'; hint.textContent = '« ' + first.slice(0, 90) + (first.length > 90 ? '…' : '') + ' »';
+    K.append(dot, inp, document.createElement('span'), hint);
+  }
+  $('#saveSpk').hidden = !keys.length;
+}
+$('#saveSpk').onclick = async () => {
+  if (!cur) return;
+  const m = await get('meetings', cur.id);
+  document.querySelectorAll('#spkList input').forEach(i => { m.speakers[i.dataset.s] = i.value.trim(); });
+  m.stage = 'summary'; m.summary = ''; await saveMeeting(m); tab = 'sum'; renderDetail(m); process(m.id);
+};
+function fullText(m){
+  return m.title + '\n' + dateFr(m.date) + (m.duration ? ' · ' + fmt(m.duration) : '') + '\n\n' +
+    'COMPTE RENDU\n' + (m.summary || '(pas encore de résumé)') + '\n\nTRANSCRIPTION\n' + transcriptText(m) + '\n';
+}
+const safe = s => s.replace(/[\\/:*?"<>|]+/g, '-').slice(0, 80);
+const ext = t => /mp4|m4a|aac/.test(t) ? '.m4a' : /ogg/.test(t) ? '.ogg' : /mpeg|mp3/.test(t) ? '.mp3' : /wav/.test(t) ? '.wav' : '.webm';
+function dl(blob, fname){ const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = fname; document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000); }
+async function copy(t){
+  try{ await navigator.clipboard.writeText(t); alertBox('Copié !', true); }
+  catch{ const ta = document.createElement('textarea'); ta.value = t; document.body.append(ta); ta.select(); try{ document.execCommand('copy'); alertBox('Copié !', true); }catch{ alertBox('Copie impossible sur ce téléphone.'); } ta.remove(); }
+}
+let boxT;
+function alertBox(t, ok){
+  let b = $('#toast');
+  if (!b){ b = document.createElement('div'); b.id = 'toast'; b.setAttribute('role','status');
+    b.style.cssText = 'position:fixed;left:16px;right:16px;bottom:calc(84px + env(safe-area-inset-bottom));padding:14px;border-radius:12px;z-index:9;font-weight:600;text-align:center'; document.body.append(b); }
+  b.style.background = ok ? '#11a36b' : '#10131c'; b.style.color = '#fff'; b.textContent = t; b.hidden = false;
+  clearTimeout(boxT); boxT = setTimeout(() => { b.hidden = true }, ok ? 1800 : 6000);
+}
+
+/* ---------- réglages UI ---------- */
+function loadSet(){
+  $('#key').value = S.get('key'); $('#lang').value = S.get('lang','fr'); $('#nspk').value = S.get('nspk',''); $('#region').value = S.get('region','us');
+  $('#needKey').hidden = !!S.get('key');
+}
+$('#saveSet').onclick = () => {
+  S.set('key', $('#key').value.trim()); S.set('lang', $('#lang').value); S.set('nspk', $('#nspk').value); S.set('region', $('#region').value);
+  loadSet(); alertBox('Réglages enregistrés', true);
+};
+$('#testKey').onclick = async () => {
+  S.set('key', $('#key').value.trim()); S.set('region', $('#region').value); loadSet();
+  const st = $('#setStatus'); st.hidden = false; st.className = 'status'; st.textContent = 'Test en cours…';
+  try{ await call(api() + '/v2/transcript?limit=1'); st.textContent = 'La clé fonctionne. Vous êtes prêt(e) !'; }
+  catch(e){ st.className = 'status err'; st.textContent = e.message; }
+};
+
+/* ---------- démarrage ---------- */
+loadSet();
+checkRecover();
+all('meetings').then(ms => ms.filter(m => m.stage !== 'done' && !m.error).forEach(m => process(m.id)));
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(()=>{});
+}
