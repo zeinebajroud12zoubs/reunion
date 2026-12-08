@@ -2,7 +2,7 @@
 'use strict';
 const $ = s => document.querySelector(s);
 const COLORS = ['#1240e0','#e0243a','#11a36b','#ff7a1a','#8a3ffc','#0aa1c2','#b8860b','#d6337f','#4d5b7c','#2f9e44'];
-const MODELS = ['claude-sonnet-5-5','claude-sonnet-4-5-20250929','gpt-5-mini'];
+const MODELS = ['claude-sonnet-4-5-20250929','claude-sonnet-5-5','claude-haiku-4-5-20251001','gemini-2.5-flash'];
 
 /* ---------- réglages ---------- */
 const S = {
@@ -191,7 +191,10 @@ async function call(url, opts = {}){
   catch(e){ throw new Error('Pas de connexion Internet (ou service injoignable). Réessayez quand le réseau revient.'); }
   let body = null; try{ body = await r.json() }catch{}
   if (!r.ok){
-    const msg = (body && (body.error || body.message || (body.error && body.error.message))) || ('Erreur ' + r.status);
+    let msg = body && (body.error && body.error.message || body.error || body.message || body.detail);
+    if (!msg) msg = 'Erreur ' + r.status;
+    const det = body && ((body.metadata && body.metadata.errors) || (body.error && body.error.metadata && body.error.metadata.errors) || body.errors);
+    if (det) msg = (typeof msg === 'object' ? JSON.stringify(msg) : msg) + ' : ' + (typeof det === 'string' ? det : JSON.stringify(det)).slice(0, 300);
     const err = new Error(r.status === 401 ? 'Clé API refusée. Vérifiez-la dans Réglages.' : String(typeof msg === 'object' ? JSON.stringify(msg) : msg));
     err.status = r.status; throw err;
   }
@@ -263,13 +266,16 @@ function prompt(m){
 }
 async function summarize(m){
   let last;
-  for (const model of MODELS){
+  const tries = [];
+  for (const model of MODELS) tries.push({model, max_tokens: 2000}, {model});
+  for (const t of tries){
     try{
       const r = await call(gw() + '/v1/chat/completions', {method:'POST', headers:{'content-type':'application/json'},
-        body: JSON.stringify({model, messages:[{role:'user', content: prompt(m)}], max_tokens: 2500})});
-      const txt = r && r.choices && r.choices[0] && r.choices[0].message && r.choices[0].message.content;
+        body: JSON.stringify({...t, messages:[{role:'user', content: prompt(m)}]})});
+      const c = r && r.choices && r.choices[0] && r.choices[0].message && r.choices[0].message.content;
+      const txt = Array.isArray(c) ? c.map(x => x.text || '').join('') : c;
       if (txt) return String(txt).trim();
-    }catch(e){ last = e; if (e.status === 401) break; }
+    }catch(e){ last = e; if (e.status === 401 || e.status === 402 || e.status === 403) break; }
   }
   throw new Error('Transcription prête, mais le résumé n\'a pas pu être créé (' + (last ? last.message : 'réponse vide') + '). Touchez « Réessayer » ou « Copier pour Claude ».');
 }
