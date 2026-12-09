@@ -52,7 +52,7 @@ nav{position:fixed;left:0;right:0;bottom:0;display:grid;grid-template-columns:re
 nav button{border:0;border-radius:0;background:none;min-height:60px;font-size:15px}
 nav button.on{color:var(--blue);font-weight:700}
 h2{font-size:22px;margin:6px 0 10px}
-.tabs{display:flex;gap:8px;margin:12px 0}.tabs button.on{background:var(--blue);color:#fff;border-color:var(--blue)}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}.tabs button{padding:10px 12px}#t-act h3{margin:16px 0 8px;font-size:17px}#t-act h3:first-of-type{margin-top:4px}.tabs button.on{background:var(--blue);color:#fff;border-color:var(--blue)}
 .warn{font-size:14px;color:var(--mute);max-width:420px}
 </style>
 </head>
@@ -96,8 +96,9 @@ h2{font-size:22px;margin:6px 0 10px}
     <div id="dMeta" class="hint"></div>
     <div id="dStatus" class="status" hidden></div>
     <div id="dActions" class="row" style="justify-content:flex-start;margin:10px 0"></div>
-    <div class="tabs"><button data-tab="sum" class="on">Résumé</button><button data-tab="tr">Transcription</button><button data-tab="spk">Intervenants</button></div>
-    <div id="t-sum" class="card summary"></div>
+    <div class="tabs"><button data-tab="act" class="on">Plan d'action</button><button data-tab="tr">Transcription</button><button data-tab="spk">Intervenants</button><button data-tab="sum">Résumé</button></div>
+    <div id="t-act" class="card"></div>
+    <div id="t-sum" class="card summary" hidden></div>
     <div id="t-tr" class="card" hidden></div>
     <div id="t-spk" class="card" hidden>
       <p class="hint" style="margin-top:0">Donnez un nom à chaque voix, puis touchez « Enregistrer les noms ». Le résumé sera refait avec les vrais noms.</p>
@@ -120,7 +121,7 @@ h2{font-size:22px;margin:6px 0 10px}
     <select id="region"><option value="us">États-Unis (par défaut)</option><option value="eu">Europe</option></select>
     <p><button id="saveSet" class="primary">Enregistrer</button> <button id="testKey">Tester la clé</button></p>
     <div id="setStatus" class="status" hidden></div>
-    <p class="hint">Version 1.2 · Les réunions sont gardées sur ce téléphone uniquement.</p>
+    <p class="hint">Version 1.3 · Les réunions sont gardées sur ce téléphone uniquement.</p>
   </section>
 </main>
 <nav>
@@ -128,6 +129,7 @@ h2{font-size:22px;margin:6px 0 10px}
   <button data-v="list">Réunions</button>
   <button data-v="set">Réglages</button>
 </nav>
+<script src="insights.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

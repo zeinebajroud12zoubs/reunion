@@ -300,7 +300,7 @@ async function openMeeting(id){
   const m = await get('meetings', id); if (!m) return;
   show('detail'); cur = m; renderDetail(m);
 }
-let tab = 'sum';
+let tab = 'act';
 document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => { tab = b.dataset.tab; cur && renderDetail(cur); });
 function btn(label, fn, primary){ const b = document.createElement('button'); b.textContent = label; if (primary) b.className = 'primary'; b.onclick = fn; return b; }
 function renderDetail(m){
@@ -327,6 +327,13 @@ function renderDetail(m){
   }); A.append(d);
   document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   $('#t-sum').hidden = tab !== 'sum'; $('#t-tr').hidden = tab !== 'tr'; $('#t-spk').hidden = tab !== 'spk';
+  $('#t-act').hidden = tab !== 'act';
+  const H = {fmt, name, copy, save: x => put('meetings', x).catch(()=>{})};
+  if (tab === 'act'){
+    const AB = $('#t-act');
+    if (!m.utt) AB.textContent = 'Le plan d\'action apparaîtra ici après la transcription.';
+    else { try{ window.ReuInsights.render(m, AB, H); }catch(e){ AB.textContent = 'Plan d\'action indisponible pour cette réunion.'; } }
+  }
   // résumé
   const S1 = $('#t-sum'); S1.textContent = '';
   if (m.summary){
@@ -384,9 +391,10 @@ function claudeBox(m, box){
   const r = document.createElement('p'); r.append(ok);
   box.append(p1, a, p2, lab, ta, r);
 }
+function planText(m){ try{ return window.ReuInsights.text(m, {fmt, name}) + '\n\n'; }catch{ return ''; } }
 function fullText(m){
   return m.title + '\n' + dateFr(m.date) + (m.duration ? ' · ' + fmt(m.duration) : '') + '\n\n' +
-    'COMPTE RENDU\n' + (m.summary || '(pas encore de résumé)') + '\n\nTRANSCRIPTION\n' + transcriptText(m) + '\n';
+    planText(m) + (m.summary ? 'COMPTE RENDU\n' + m.summary + '\n\n' : '') + 'TRANSCRIPTION\n' + transcriptText(m) + '\n';
 }
 const safe = s => s.replace(/[\\/:*?"<>|]+/g, '-').slice(0, 80);
 const ext = t => /mp4|m4a|aac/.test(t) ? '.m4a' : /ogg/.test(t) ? '.ogg' : /mpeg|mp3/.test(t) ? '.mp3' : /wav/.test(t) ? '.wav' : '.webm';
