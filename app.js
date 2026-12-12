@@ -245,9 +245,7 @@ async function process(id){
       }
     }
     if (m.stage === 'summary'){
-      status(m, 'Rédaction du résumé…');
-      try{ m.summary = await summarize(m); m.stage = 'done'; m.noai = false; }
-      catch(e){ if (!e.noai) throw e; m.noai = true; m.msg = ''; m.stage = 'done'; }
+      m.noai = true; m.msg = ''; m.stage = 'done'; // résumé automatique désactivé : bouton Claude dans l'onglet Résumé
       await saveMeeting(m);
     }
   }catch(e){
@@ -314,48 +312,56 @@ function renderDetail(m){
   const A = $('#dActions'); A.textContent = '';
   if (m.error) A.append(btn('Réessayer', () => process(m.id), true));
   if (m.utt){
-    A.append(btn('Copier', () => copy(fullText(m))));
-    if (navigator.share) A.append(btn('Partager', () => navigator.share({title:m.title, text: fullText(m)}).catch(()=>{})));
-    A.append(btn('Télécharger (.txt)', () => dl(new Blob([fullText(m)], {type:'text/plain;charset=utf-8'}), safe(m.title) + '.txt')));
-    A.append(btn('Copier pour Claude', () => copy(prompt(m))));
+    A.append(btn('Envoyer le texte', () => shareFile(new Blob([fullText(m)], {type:'text/plain'}), safe(m.title) + '.txt', 'text/plain'), true));
+    A.append(btn('Copier le texte', () => copy(fullText(m))));
   }
-  if (m.utt) A.append(btn('Envoyer le texte', () => {
-    const f = new Blob([fullText(m)], {type:'text/plain'});
-    shareFile(f, safe(m.title) + '.txt', 'text/plain', m.title);
-  }, true));
   const isM4a = /mp4|m4a|aac/.test(m.mime || '');
-  const ab = btn(isM4a ? 'Envoyer l\'audio' : (mp3Ready.has(m.id) || m.mp3) ? 'Envoyer l\'audio (MP3)' : 'Préparer l\'audio (MP3)', async () => {
-    if (isM4a){ const b = await get('audio', m.id); if (b) shareFile(b, safe(m.title) + '.m4a', 'audio/mp4', m.title); return; }
-    const ready = mp3Ready.get(m.id) || (m.mp3 && await get('audio', m.id + '#mp3'));
-    if (ready) return shareFile(ready, safe(m.title) + '.mp3', 'audio/mpeg', m.title);
-    if (converting.has(m.id)) return;
-    converting.add(m.id);
-    try{
-      const src = await get('audio', m.id);
-      if (!src) throw new Error('Audio introuvable sur ce téléphone.');
-      const mp3 = await toMp3(m.id, src, pc => { const b = document.getElementById('mp3btn'); if (b) b.textContent = 'Préparation… ' + pc + ' % (gardez l\'écran ouvert)'; });
-      mp3Ready.set(m.id, mp3); converting.delete(m.id);
-      const x = await get('meetings', m.id); if (x){ x.mp3 = true; await saveMeeting(x); }
-      alertBox('Audio prêt : touchez « Envoyer l\'audio (MP3) »', true);
-    }catch(e){
-      alertBox('Conversion interrompue (' + (e.message || e) + '). Touchez à nouveau pour reprendre, ou utilisez « Audio d\'origine ».');
-    }finally{ converting.delete(m.id); const b = document.getElementById('mp3btn'); if (b && !mp3Ready.has(m.id)) b.textContent = 'Préparer l\'audio (MP3)'; }
-  }, isM4a);
-  ab.id = 'mp3btn';
-  if (converting.has(m.id)) ab.textContent = 'Préparation…';
-  else if (mp3Ready.has(m.id) || m.mp3) ab.className = 'primary';
-  A.append(ab);
-  A.append(btn('Enregistrer l\'audio sur le téléphone', async () => {
-    const mp = mp3Ready.get(m.id) || (m.mp3 && await get('audio', m.id + '#mp3'));
-    const b = mp || await get('audio', m.id); if (!b) return;
-    dl(b, safe(m.title) + (mp ? '.mp3' : ext(b.type)));
-    alertBox('Enregistré dans « Téléchargements ». Dans Gmail : trombone, puis « Joindre un fichier », puis Téléchargements.', true);
+  const mp = mp3Ready.get(m.id);
+  const audioBox = document.createElement('div'); audioBox.style.cssText = 'flex-basis:100%;display:flex;flex-wrap:wrap;gap:10px';
+  if (isM4a){
+    audioBox.append(btn('Envoyer l\'audio', async () => { const b = await get('audio', m.id); if (b) shareFile(b, safe(m.title) + '.m4a', 'audio/mp4'); }, true));
+  } else if (mp){
+    const mb = Math.round(mp.blob.size / 1e6) || 1;
+    audioBox.append(btn('Envoyer l\'audio (' + mb + ' Mo)', () => shareFile(mp.blob, safe(m.title) + '.mp3', 'audio/mpeg'), true));
+    const parts = splitParts(mp);
+    if (parts.length > 1){
+      const h = document.createElement('div'); h.className = 'hint'; h.style.flexBasis = '100%';
+      h.textContent = 'Trop gros pour un seul mail Gmail (25 Mo max). Pour Gmail, envoyez un mail par partie :';
+      audioBox.append(h);
+      parts.forEach((pb, i) => audioBox.append(btn('Partie ' + (i+1) + '/' + parts.length + ' (' + (Math.round(pb.size/1e6) || 1) + ' Mo)', () => shareFile(pb, safe(m.title) + ' - partie ' + (i+1) + '.mp3', 'audio/mpeg'))));
+    }
+  } else {
+    const ab = btn(converting.has(m.id) ? 'Préparation…' : 'Préparer l\'audio à envoyer', async () => {
+      if (converting.has(m.id)) return;
+      converting.add(m.id);
+      try{
+        const src = await get('audio', m.id);
+        if (!src) throw new Error('Audio introuvable sur ce téléphone.');
+        const r = await toMp3(m.id, src, pc => { const b = document.getElementById('mp3btn'); if (b) b.textContent = 'Préparation… ' + pc + ' % (gardez l\'écran ouvert)'; });
+        mp3Ready.set(m.id, r); converting.delete(m.id);
+        alertBox('Audio prêt : touchez « Envoyer l\'audio »', true);
+      }catch(e){
+        alertBox('Préparation interrompue (' + (e.message || e) + '). Touchez à nouveau : elle reprend où elle s\'était arrêtée.');
+      }finally{ converting.delete(m.id); if (cur && cur.id === m.id) renderDetail(cur); }
+    }, true);
+    ab.id = 'mp3btn';
+    audioBox.append(ab);
+    const h = document.createElement('div'); h.className = 'hint'; h.style.flexBasis = '100%';
+    h.textContent = 'L\'audio est converti en MP3 (lisible partout, WhatsApp et mail), environ 11 Mo par heure. Comptez une à deux minutes par heure de réunion.';
+    audioBox.append(h);
+  }
+  audioBox.append(btn('Enregistrer l\'audio sur le téléphone', async () => {
+    const r = mp3Ready.get(m.id);
+    const b = r ? r.blob : await get('audio', m.id); if (!b) return;
+    dl(b, safe(m.title) + (r ? '.mp3' : ext(b.type)));
+    alertBox('Enregistré dans « Téléchargements ». Dans Gmail : trombone, « Joindre un fichier », puis Téléchargements.', true);
   }));
-  if (!isM4a) A.append(btn('Audio d\'origine (immédiat)', async () => { const b = await get('audio', m.id); if (b) shareFile(b, safe(m.title) + ext(b.type), b.type, m.title); }));
+  A.append(audioBox);
+  if (!mp && !isM4a && !converting.has(m.id)) get('audio', m.id + '#mp3b').then(r => { if (r && r.blob){ mp3Ready.set(m.id, r); if (cur && cur.id === m.id) renderDetail(cur); } }).catch(()=>{});
   let armed = 0;
   const d = btn('Supprimer', async () => {
     if (Date.now() - armed > 4000){ armed = Date.now(); d.textContent = 'Confirmer la suppression'; return; }
-    await del('meetings', m.id); await del('audio', m.id); await del('audio', m.id + '#mp3').catch(()=>{}); await del('audio', m.id + '#mp3part').catch(()=>{}); show('list');
+    await del('meetings', m.id); await del('audio', m.id); for (const k of ['#mp3','#mp3part','#mp3b','#mp3bpart']) await del('audio', m.id + k).catch(()=>{}); show('list');
   }); A.append(d);
   document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   $('#t-sum').hidden = tab !== 'sum'; $('#t-tr').hidden = tab !== 'tr'; $('#t-spk').hidden = tab !== 'spk';
@@ -449,35 +455,49 @@ async function shareFile(blob, fname, type, title){
 }
 /* Conversion MP3 : dans un worker, avec reprise si l'application est fermée en cours de route */
 async function toMp3(id, blob, onProg){
-  const done = await get('audio', id + '#mp3'); if (done) return done;
+  const done = await get('audio', id + '#mp3b'); if (done && done.blob) return done;
   const AC = window.AudioContext || window.webkitAudioContext;
   let ctx; try{ ctx = new AC({sampleRate:16000}); }catch{ ctx = new AC(); }
   const ab = await blob.arrayBuffer();
   const buf = await new Promise((res, rej) => { const pr = ctx.decodeAudioData(ab, res, rej); if (pr && pr.then) pr.then(res, rej); });
   try{ ctx.close(); }catch{}
   const pcm = buf.getChannelData(0).slice(), rate = buf.sampleRate;
-  let prog = (await get('audio', id + '#mp3part')) || {pos:0, blob:new Blob([], {type:'audio/mpeg'})};
-  if (prog.rate && prog.rate !== rate) prog = {pos:0, blob:new Blob([], {type:'audio/mpeg'})};
+  const empty = () => ({pos:0, rate, cuts:[], blob:new Blob([], {type:'audio/mpeg'})});
+  let prog = (await get('audio', id + '#mp3bpart')) || empty();
+  if (prog.rate !== rate) prog = empty();
   let lock; try{ lock = await navigator.wakeLock.request('screen'); }catch{}
   try{
     return await new Promise((res, rej) => {
-      const w = new Worker('mp3-worker.js');
+      const w = new Worker('mp3-worker.js?v=2');
       w.onerror = e => { w.terminate(); rej(new Error(e.message || 'erreur de conversion')); };
       w.onmessage = async e => {
         const d = e.data;
-        prog = {pos:d.pos, rate, blob:new Blob([prog.blob, d.data], {type:'audio/mpeg'})};
+        prog = {pos:d.pos, rate, cuts: prog.cuts.concat(prog.blob.size), blob:new Blob([prog.blob, d.data], {type:'audio/mpeg'})};
         onProg(Math.round(d.pos / d.len * 100));
         if (d.done){
           w.terminate();
-          await put('audio', prog.blob, id + '#mp3').catch(()=>{});
-          await del('audio', id + '#mp3part').catch(()=>{});
-          res(prog.blob);
-        } else put('audio', prog, id + '#mp3part').catch(()=>{});
+          const r = {blob: prog.blob, cuts: prog.cuts};
+          await put('audio', r, id + '#mp3b').catch(()=>{});
+          await del('audio', id + '#mp3bpart').catch(()=>{});
+          res(r);
+        } else put('audio', prog, id + '#mp3bpart').catch(()=>{});
       };
       onProg(Math.round(prog.pos / pcm.length * 100));
-      w.postMessage({pcm, rate, from: prog.pos}, [pcm.buffer]);
+      w.postMessage({pcm, rate, from: prog.pos, kbps: 24}, [pcm.buffer]);
     });
   } finally { try{ lock && lock.release(); }catch{} }
+}
+/* découpe en morceaux de moins de 24 Mo, aux frontières des segments MP3 (chacun lisible seul) */
+function splitParts(r, max = 24e6){
+  if (r.blob.size <= max) return [r.blob];
+  const cuts = (r.cuts || []).filter(c => c > 0).concat(r.blob.size);
+  const out = []; let start = 0, lastOk = 0;
+  for (const c of cuts){
+    if (c - start > max && lastOk > start){ out.push(r.blob.slice(start, lastOk, 'audio/mpeg')); start = lastOk; }
+    lastOk = c;
+  }
+  out.push(r.blob.slice(start, r.blob.size, 'audio/mpeg'));
+  return out;
 }
 function dl(blob, fname){ const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = fname; document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000); }
 async function copy(t){
@@ -512,7 +532,10 @@ $('#testKey').onclick = async () => {
 /* ---------- démarrage ---------- */
 loadSet();
 checkRecover();
-all('meetings').then(ms => ms.filter(m => m.stage !== 'done' && !m.error).forEach(m => process(m.id)));
+all('meetings').then(async ms => {
+  for (const m of ms) if (m.utt && (m.stage === 'summary' || /résumé/.test(m.error || ''))){ m.error = ''; m.stage = 'done'; m.noai = !m.summary; await put('meetings', m); }
+  ms.filter(m => m.stage !== 'done' && !m.error && !m.utt).forEach(m => process(m.id));
+});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(()=>{});
 }

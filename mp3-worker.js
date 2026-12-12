@@ -1,8 +1,8 @@
 /* Conversion MP3 en arrière-plan (hors de l'écran principal, pour ne pas le bloquer). */
 importScripts('lame.min.js');
 self.onmessage = e => {
-  const {pcm, rate, from} = e.data; // pcm : Float32Array (mono) ; from : position de reprise
-  const mk = () => new lamejs.Mp3Encoder(1, rate, rate <= 16000 ? 32 : 48);
+  const {pcm, rate, from, kbps} = e.data; // pcm : Float32Array (mono) ; from : position de reprise
+  const mk = () => new lamejs.Mp3Encoder(1, rate, kbps || (rate <= 16000 ? 32 : 48));
   let enc = mk();
   const step = 1152, len = pcm.length, buf = new Int16Array(step);
   const every = Math.max(step, Math.floor(len / 40 / step) * step); // ~40 envois de progression
