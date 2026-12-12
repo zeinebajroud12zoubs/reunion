@@ -345,6 +345,12 @@ function renderDetail(m){
   if (converting.has(m.id)) ab.textContent = 'Préparation…';
   else if (mp3Ready.has(m.id) || m.mp3) ab.className = 'primary';
   A.append(ab);
+  A.append(btn('Enregistrer l\'audio sur le téléphone', async () => {
+    const mp = mp3Ready.get(m.id) || (m.mp3 && await get('audio', m.id + '#mp3'));
+    const b = mp || await get('audio', m.id); if (!b) return;
+    dl(b, safe(m.title) + (mp ? '.mp3' : ext(b.type)));
+    alertBox('Enregistré dans « Téléchargements ». Dans Gmail : trombone, puis « Joindre un fichier », puis Téléchargements.', true);
+  }));
   if (!isM4a) A.append(btn('Audio d\'origine (immédiat)', async () => { const b = await get('audio', m.id); if (b) shareFile(b, safe(m.title) + ext(b.type), b.type, m.title); }));
   let armed = 0;
   const d = btn('Supprimer', async () => {
@@ -433,10 +439,13 @@ async function shareFile(blob, fname, type, title){
   try{
     if (navigator.canShare) for (const [n, t] of cands){
       const g = new File([blob], n, {type: t});
-      if (navigator.canShare({files:[g]})){ await navigator.share({files:[g], title: title || fname}); return; }
+      if (navigator.canShare({files:[g]})){
+        if (blob.size > 24e6) alertBox('Fichier de ' + Math.round(blob.size/1e6) + ' Mo : trop gros pour une pièce jointe Gmail (25 Mo). Préférez WhatsApp ou « Enregistrer sur le téléphone ».');
+        await navigator.share({files:[g]}); return; // fichier seul : avec un titre ou un texte, Gmail ignore parfois la pièce jointe
+      }
     }
   }catch(e){ if (e && e.name === 'AbortError') return; }
-  dl(f, fname); alertBox('Fichier enregistré dans « Téléchargements ».', true);
+  dl(f, fname); alertBox('Fichier enregistré dans « Téléchargements ». Dans Gmail, touchez le trombone puis « Joindre un fichier ».', true);
 }
 /* Conversion MP3 : dans un worker, avec reprise si l'application est fermée en cours de route */
 async function toMp3(id, blob, onProg){
@@ -481,7 +490,7 @@ function alertBox(t, ok){
   if (!b){ b = document.createElement('div'); b.id = 'toast'; b.setAttribute('role','status');
     b.style.cssText = 'position:fixed;left:16px;right:16px;bottom:calc(84px + env(safe-area-inset-bottom));padding:14px;border-radius:12px;z-index:9;font-weight:600;text-align:center'; document.body.append(b); }
   b.style.background = ok ? '#11a36b' : '#10131c'; b.style.color = '#fff'; b.textContent = t; b.hidden = false;
-  clearTimeout(boxT); boxT = setTimeout(() => { b.hidden = true }, ok ? 1800 : 6000);
+  clearTimeout(boxT); boxT = setTimeout(() => { b.hidden = true }, ok && t.length < 40 ? 1800 : 7000);
 }
 
 /* ---------- réglages UI ---------- */
