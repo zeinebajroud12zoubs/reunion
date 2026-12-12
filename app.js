@@ -319,7 +319,29 @@ function renderDetail(m){
     A.append(btn('Télécharger (.txt)', () => dl(new Blob([fullText(m)], {type:'text/plain;charset=utf-8'}), safe(m.title) + '.txt')));
     A.append(btn('Copier pour Claude', () => copy(prompt(m))));
   }
-  A.append(btn('Audio', async () => { const b = await get('audio', m.id); if (b) dl(b, safe(m.title) + ext(b.type)); }));
+  if (m.utt) A.append(btn('Envoyer le texte', () => {
+    const f = new Blob([fullText(m)], {type:'text/plain'});
+    shareFile(f, safe(m.title) + '.txt', 'text/plain', m.title);
+  }, true));
+  const ab = btn(mp3Ready.has(m.id) ? 'Envoyer l\'audio (MP3)' : 'Préparer l\'audio (MP3)', async () => {
+    const ready = mp3Ready.get(m.id);
+    if (ready) return shareFile(ready, safe(m.title) + '.mp3', 'audio/mpeg', m.title);
+    if (ab.disabled) return;
+    ab.disabled = true;
+    try{
+      const src = await get('audio', m.id);
+      if (!src) throw new Error('Audio introuvable sur ce téléphone.');
+      const mp3 = await toMp3(src, pc => { ab.textContent = 'Préparation… ' + pc + ' %'; });
+      mp3Ready.set(m.id, mp3);
+      ab.textContent = 'Envoyer l\'audio (MP3)'; ab.className = 'primary';
+      alertBox('Audio prêt : touchez « Envoyer l\'audio (MP3) »', true);
+    }catch(e){
+      ab.textContent = 'Préparer l\'audio (MP3)';
+      alertBox('Conversion impossible (' + (e.message || e) + '). Essayez « Audio d\'origine ».');
+    }finally{ ab.disabled = false; }
+  });
+  A.append(ab);
+  A.append(btn('Audio d\'origine', async () => { const b = await get('audio', m.id); if (b) shareFile(b, safe(m.title) + ext(b.type), b.type, m.title); }));
   let armed = 0;
   const d = btn('Supprimer', async () => {
     if (Date.now() - armed > 4000){ armed = Date.now(); d.textContent = 'Confirmer la suppression'; return; }
@@ -396,8 +418,38 @@ function fullText(m){
   return m.title + '\n' + dateFr(m.date) + (m.duration ? ' · ' + fmt(m.duration) : '') + '\n\n' +
     planText(m) + (m.summary ? 'COMPTE RENDU\n' + m.summary + '\n\n' : '') + 'TRANSCRIPTION\n' + transcriptText(m) + '\n';
 }
-const safe = s => s.replace(/[\\/:*?"<>|]+/g, '-').slice(0, 80);
+const safe = s => (s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9 _-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || 'reunion');
 const ext = t => /mp4|m4a|aac/.test(t) ? '.m4a' : /ogg/.test(t) ? '.ogg' : /mpeg|mp3/.test(t) ? '.mp3' : /wav/.test(t) ? '.wav' : '.webm';
+const mp3Ready = new Map();
+async function shareFile(blob, fname, type, title){
+  const f = new File([blob], fname, {type: (type || blob.type || 'application/octet-stream').split(';')[0]});
+  try{
+    if (navigator.canShare && navigator.canShare({files:[f]})){ await navigator.share({files:[f], title: title || fname}); return; }
+  }catch(e){ if (e && e.name === 'AbortError') return; }
+  dl(f, fname); alertBox('Fichier enregistré dans « Téléchargements ».', true);
+}
+let lameP;
+function loadLame(){
+  return lameP ||= new Promise((res, rej) => { const sc = document.createElement('script'); sc.src = 'lame.min.js'; sc.onload = () => res(window.lamejs); sc.onerror = () => { lameP = null; rej(new Error('pas de connexion')); }; document.head.append(sc); });
+}
+async function toMp3(blob, onProg){
+  const lame = await loadLame();
+  const AC = window.AudioContext || window.webkitAudioContext;
+  let ctx; try{ ctx = new AC({sampleRate:16000}); }catch{ ctx = new AC(); }
+  const buf = await new Promise((res, rej) => { blob.arrayBuffer().then(ab => { const p = ctx.decodeAudioData(ab, res, rej); if (p && p.then) p.then(res, rej); }, rej); });
+  try{ ctx.close(); }catch{}
+  const rate = buf.sampleRate, ch = buf.getChannelData(0), len = ch.length;
+  const enc = new lame.Mp3Encoder(1, rate, rate <= 16000 ? 32 : 48);
+  const out = [], step = 1152, block = step * 200, pcm = new Int16Array(step);
+  for (let i = 0; i < len; i += step){
+    const n = Math.min(step, len - i), part = n === step ? pcm : new Int16Array(n);
+    for (let j = 0; j < n; j++){ const v = Math.max(-1, Math.min(1, ch[i+j])); part[j] = v < 0 ? v * 0x8000 : v * 0x7fff; }
+    const d = enc.encodeBuffer(part); if (d.length) out.push(new Uint8Array(d));
+    if (i % block === 0){ onProg && onProg(Math.round(i / len * 100)); await new Promise(r => setTimeout(r, 0)); }
+  }
+  const e = enc.flush(); if (e.length) out.push(new Uint8Array(e));
+  return new Blob(out, {type:'audio/mpeg'});
+}
 function dl(blob, fname){ const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = fname; document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000); }
 async function copy(t){
   try{ await navigator.clipboard.writeText(t); alertBox('Copié !', true); }
