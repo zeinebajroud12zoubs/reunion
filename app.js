@@ -616,6 +616,6 @@ all('meetings').then(async ms => {
   for (const m of ms) if (m.utt && (m.stage === 'summary' || /résumé/.test(m.error || ''))){ m.error = ''; m.stage = 'done'; m.noai = !m.summary; await put('meetings', m); }
   ms.filter(m => m.stage !== 'done' && !m.error && !m.utt).forEach(m => process(m.id));
 });
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', {updateViaCache:'none'}).catch(()=>{});
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(()=>{});
 }
