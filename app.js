@@ -456,36 +456,48 @@ async function shareFile(blob, fname, type, title){
 /* Conversion MP3 : dans un worker, avec reprise si l'application est fermée en cours de route */
 async function toMp3(id, blob, onProg){
   const done = await get('audio', id + '#mp3b'); if (done && done.blob) return done;
+  onProg(0);
   const AC = window.AudioContext || window.webkitAudioContext;
   let ctx; try{ ctx = new AC({sampleRate:16000}); }catch{ ctx = new AC(); }
-  const ab = await blob.arrayBuffer();
-  const buf = await new Promise((res, rej) => { const pr = ctx.decodeAudioData(ab, res, rej); if (pr && pr.then) pr.then(res, rej); });
-  try{ ctx.close(); }catch{}
-  const pcm = buf.getChannelData(0).slice(), rate = buf.sampleRate;
-  const empty = () => ({pos:0, rate, cuts:[], blob:new Blob([], {type:'audio/mpeg'})});
-  let prog = (await get('audio', id + '#mp3bpart')) || empty();
-  if (prog.rate !== rate) prog = empty();
-  let lock; try{ lock = await navigator.wakeLock.request('screen'); }catch{}
+  let buf;
   try{
-    return await new Promise((res, rej) => {
-      const w = new Worker('mp3-worker.js?v=2');
-      w.onerror = e => { w.terminate(); rej(new Error(e.message || 'erreur de conversion')); };
-      w.onmessage = async e => {
-        const d = e.data;
-        prog = {pos:d.pos, rate, cuts: prog.cuts.concat(prog.blob.size), blob:new Blob([prog.blob, d.data], {type:'audio/mpeg'})};
-        onProg(Math.round(d.pos / d.len * 100));
-        if (d.done){
-          w.terminate();
-          const r = {blob: prog.blob, cuts: prog.cuts};
-          await put('audio', r, id + '#mp3b').catch(()=>{});
-          await del('audio', id + '#mp3bpart').catch(()=>{});
-          res(r);
-        } else put('audio', prog, id + '#mp3bpart').catch(()=>{});
-      };
-      onProg(Math.round(prog.pos / pcm.length * 100));
-      w.postMessage({pcm, rate, from: prog.pos, kbps: 24}, [pcm.buffer]);
-    });
-  } finally { try{ lock && lock.release(); }catch{} }
+    let ab = await blob.arrayBuffer();
+    buf = await new Promise((res, rej) => { const pr = ctx.decodeAudioData(ab, res, rej); if (pr && pr.then) pr.then(res, rej); });
+    ab = null;
+  }catch(e){ throw new Error('lecture de l\'audio impossible : ' + (e && e.message || e)); }
+  finally{ try{ ctx.close(); }catch{} }
+  const src = buf.getChannelData(0), srcRate = buf.sampleRate, ratio = srcRate / 16000;
+  const OUT = 16000, len = src.length;
+  const CH = Math.round(srcRate * 300); // morceaux de 5 minutes
+  const empty = () => ({pos:0, rate:srcRate, cuts:[], blob:new Blob([], {type:'audio/mpeg'})});
+  let prog = (await get('audio', id + '#mp3bpart')) || empty();
+  if (prog.rate !== srcRate || prog.pos > len) prog = empty();
+  let lock; try{ lock = await navigator.wakeLock.request('screen'); }catch{}
+  const w = new Worker('mp3-worker.js?v=3');
+  try{
+    w.postMessage({type:'start', rate: OUT, kbps: 24});
+    while (prog.pos < len){
+      const end = Math.min(len, prog.pos + CH);
+      let pcm;
+      if (ratio === 1) pcm = src.slice(prog.pos, end);
+      else { // rééchantillonnage simple vers 16 kHz (moyenne)
+        const n = Math.floor((end - prog.pos) / ratio); pcm = new Float32Array(n);
+        for (let i = 0; i < n; i++){ const a0 = prog.pos + Math.floor(i * ratio), a1 = Math.min(end, prog.pos + Math.floor((i + 1) * ratio)); let sum = 0; for (let k = a0; k < a1; k++) sum += src[k]; pcm[i] = a1 > a0 ? sum / (a1 - a0) : 0; }
+      }
+      const part = await new Promise((res, rej) => {
+        w.onmessage = e => e.data.type === 'error' ? rej(new Error(e.data.message)) : res(e.data);
+        w.onerror = e => rej(new Error(e.message || 'erreur de conversion'));
+        w.postMessage({type:'data', pcm, end}, [pcm.buffer]);
+      });
+      prog = {pos: end, rate: srcRate, cuts: prog.cuts.concat(prog.blob.size), blob: new Blob([prog.blob, part.data], {type:'audio/mpeg'})};
+      onProg(Math.round(end / len * 100));
+      if (end < len) await put('audio', prog, id + '#mp3bpart').catch(()=>{});
+    }
+    const r = {blob: prog.blob, cuts: prog.cuts};
+    await put('audio', r, id + '#mp3b').catch(()=>{});
+    await del('audio', id + '#mp3bpart').catch(()=>{});
+    return r;
+  } finally { w.terminate(); try{ lock && lock.release(); }catch{} }
 }
 /* découpe en morceaux de moins de 24 Mo, aux frontières des segments MP3 (chacun lisible seul) */
 function splitParts(r, max = 24e6){
