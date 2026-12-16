@@ -335,7 +335,7 @@ function renderDetail(m){
       try{
         const src = await get('audio', m.id);
         if (!src) throw new Error('Audio introuvable sur ce téléphone.');
-        const r = await toMp3(m.id, src, pc => { const b = document.getElementById('mp3btn'); if (b) b.textContent = 'Préparation… ' + pc + ' % (gardez l\'écran ouvert)'; }, m.duration);
+        const r = await toMp3(m.id, src, (pc, np) => { const b = document.getElementById('mp3btn'); if (b) b.textContent = 'Préparation… ' + pc + ' %' + (np ? ' (' + np + ' morceaux)' : '') + ' — gardez l\'écran ouvert'; }, m.duration);
         mp3Ready.set(m.id, r); converting.delete(m.id);
         alertBox('Audio prêt : touchez « Envoyer l\'audio »', true);
       }catch(e){
@@ -347,6 +347,16 @@ function renderDetail(m){
     const h = document.createElement('div'); h.className = 'hint'; h.style.flexBasis = '100%';
     h.textContent = 'L\'audio est converti en MP3 (lisible partout, WhatsApp et mail), environ 11 Mo par heure. Comptez une à deux minutes par heure de réunion.';
     audioBox.append(h);
+  }
+  if (!mp && /mp4|m4a|aac/.test(m.mime || '') && (m.size || 0) > 24e6){
+    const rp = rawParts.get(m.id);
+    if (!rp) audioBox.append(btn('Découper en parties (immédiat, sans conversion)', async () => {
+      const src = await get('audio', m.id); if (!src) return;
+      const parts = await audioPieces(src, 20e6, true);
+      if (parts.length < 2) return alertBox('Découpage impossible pour ce fichier. Utilisez « Préparer l\'audio à envoyer ».');
+      rawParts.set(m.id, parts); renderDetail(m); alertBox('Prêt : envoyez chaque partie (un mail par partie).', true);
+    }, true));
+    else rp.forEach((pb, i) => audioBox.append(btn('Partie ' + (i+1) + '/' + rp.length + ' (' + Math.round(pb.size/1e6) + ' Mo)', () => shareFile(pb, safe(m.title) + ' - partie ' + (i+1) + '.m4a', 'audio/mp4'), true)));
   }
   audioBox.append(btn('Enregistrer l\'audio sur le téléphone', async () => {
     const r = mp3Ready.get(m.id);
@@ -434,11 +444,11 @@ function fullText(m){
 }
 const safe = s => (s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Za-z0-9 _-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || 'reunion');
 const ext = t => /mp4|m4a|aac/.test(t) ? '.m4a' : /ogg/.test(t) ? '.ogg' : /mpeg|mp3/.test(t) ? '.mp3' : /wav/.test(t) ? '.wav' : '.webm';
-const mp3Ready = new Map(), converting = new Set();
+const mp3Ready = new Map(), converting = new Set(), rawParts = new Map();
 async function shareFile(blob, fname, type, title){
   const t0 = (type || blob.type || 'application/octet-stream').split(';')[0];
   const cands = [[fname, t0]];
-  if (t0 === 'audio/mp4') cands.push([fname, 'audio/x-m4a']);
+  if (t0 === 'audio/mp4') cands.unshift([fname, 'audio/x-m4a']), cands.push([fname.replace(/\.\w+$/, '.mp4'), 'video/mp4']);
   if (t0 === 'audio/webm') cands.push([fname.replace(/\.\w+$/, '.weba'), 'audio/webm'], [fname, 'video/webm']);
   let f = new File([blob], fname, {type: t0});
   try{
@@ -456,7 +466,27 @@ async function shareFile(blob, fname, type, title){
 /* Découpe le fichier d'origine en morceaux décodables séparément (le navigateur refuse de
    décoder d'un coup une réunion de plusieurs heures). WebM : en-tête + groupes de « clusters ».
    MP4 fragmenté : en-tête (ftyp+moov) + groupes de fragments (moof+mdat). */
-async function audioPieces(blob, target){
+/* remet l'horloge de chaque partie à zéro (sinon la partie 2 « commence » à 1 h 35 dans certains lecteurs) */
+function rebaseTfdt(b){
+  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength); let base = null;
+  const walk = (off, end) => {
+    while (off + 8 <= end){
+      const size = dv.getUint32(off), type = String.fromCharCode(b[off+4],b[off+5],b[off+6],b[off+7]);
+      if (size < 8 || off + size > end) return;
+      if (type === 'moof' || type === 'traf') walk(off + 8, off + size);
+      else if (type === 'tfdt'){
+        const v = b[off+8], p = off + 12;
+        const t = v === 1 ? Number(dv.getBigUint64(p)) : dv.getUint32(p);
+        if (base === null) base = t;
+        if (v === 1) dv.setBigUint64(p, BigInt(t - base)); else dv.setUint32(p, t - base);
+      }
+      off += size;
+    }
+  };
+  walk(0, b.length);
+  return b;
+}
+async function audioPieces(blob, target, rebase){
   const u8 = new Uint8Array(await blob.arrayBuffer());
   const n = u8.length, pieces = [];
   const isMp4 = n > 8 && String.fromCharCode(u8[4],u8[5],u8[6],u8[7]) === 'ftyp';
@@ -473,7 +503,7 @@ async function audioPieces(blob, target){
     const init = blob.slice(0, initEnd); let start = frags[0];
     for (let i = 1; i <= frags.length; i++){
       const end = i < frags.length ? frags[i] : n;
-      if (end - start >= target || i === frags.length){ pieces.push(new Blob([init, blob.slice(start, end)], {type: blob.type})); start = end; }
+      if (end - start >= target || i === frags.length){ pieces.push(new Blob([init, rebase ? rebaseTfdt(u8.slice(start, end)) : blob.slice(start, end)], {type: blob.type})); start = end; }
     }
     return pieces;
   }
@@ -500,6 +530,7 @@ async function toMp3(id, blob, onProg, durMs){
   onProg(0);
   const target = durMs > 0 ? Math.max(1e6, blob.size * 600000 / durMs) : 4e6; // ~10 min par morceau
   const pieces = await audioPieces(blob, target);
+  onProg(0, pieces.length);
   const AC = window.AudioContext || window.webkitAudioContext;
   let ctx; try{ ctx = new AC({sampleRate:16000}); }catch{ ctx = new AC(); }
   const empty = () => ({piece:0, n:pieces.length, cuts:[], blob:new Blob([], {type:'audio/mpeg'})});
@@ -513,8 +544,8 @@ async function toMp3(id, blob, onProg, durMs){
       let buf;
       try{
         const ab = await pieces[prog.piece].arrayBuffer();
-        buf = await new Promise((res, rej) => { const pr = ctx.decodeAudioData(ab, res, rej); if (pr && pr.then) pr.then(res, rej); });
-      }catch(e){ throw new Error('lecture de l\'audio impossible (morceau ' + (prog.piece + 1) + '/' + pieces.length + ')'); }
+        buf = await new Promise((res, rej) => { const to = setTimeout(() => rej(new Error('trop long')), 120000); const ok = v => { clearTimeout(to); res(v); }, ko = e => { clearTimeout(to); rej(e); }; const pr = ctx.decodeAudioData(ab, ok, ko); if (pr && pr.then) pr.then(ok, ko); });
+      }catch(e){ throw new Error('lecture de l\'audio impossible (morceau ' + (prog.piece + 1) + '/' + pieces.length + ', ' + (e && e.message || e) + ')'); }
       const src = buf.getChannelData(0), ratio = buf.sampleRate / 16000;
       let pcm;
       if (ratio === 1) pcm = src.slice();
@@ -527,7 +558,7 @@ async function toMp3(id, blob, onProg, durMs){
         w.postMessage({type:'data', pcm, end: 0}, [pcm.buffer]);
       });
       prog = {piece: prog.piece + 1, n: pieces.length, cuts: prog.cuts.concat(prog.blob.size), blob: new Blob([prog.blob, part.data], {type:'audio/mpeg'})};
-      onProg(Math.round(prog.piece / pieces.length * 100));
+      onProg(Math.round(prog.piece / pieces.length * 100), pieces.length);
       if (prog.piece < pieces.length) await put('audio', prog, id + '#mp3bpart').catch(()=>{});
     }
     const r = {blob: prog.blob, cuts: prog.cuts};
