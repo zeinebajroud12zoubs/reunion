@@ -318,9 +318,7 @@ function renderDetail(m){
   const isM4a = /mp4|m4a|aac/.test(m.mime || '');
   const mp = mp3Ready.get(m.id);
   const audioBox = document.createElement('div'); audioBox.style.cssText = 'flex-basis:100%;display:flex;flex-wrap:wrap;gap:10px';
-  if (isM4a){
-    audioBox.append(btn('Envoyer l\'audio', async () => { const b = await get('audio', m.id); if (b) shareFile(b, safe(m.title) + '.m4a', 'audio/mp4'); }, true));
-  } else if (mp){
+  if (mp){
     const mb = Math.round(mp.blob.size / 1e6) || 1;
     audioBox.append(btn('Envoyer l\'audio (' + mb + ' Mo)', () => shareFile(mp.blob, safe(m.title) + '.mp3', 'audio/mpeg'), true));
     const parts = splitParts(mp);
@@ -337,7 +335,7 @@ function renderDetail(m){
       try{
         const src = await get('audio', m.id);
         if (!src) throw new Error('Audio introuvable sur ce téléphone.');
-        const r = await toMp3(m.id, src, pc => { const b = document.getElementById('mp3btn'); if (b) b.textContent = 'Préparation… ' + pc + ' % (gardez l\'écran ouvert)'; });
+        const r = await toMp3(m.id, src, pc => { const b = document.getElementById('mp3btn'); if (b) b.textContent = 'Préparation… ' + pc + ' % (gardez l\'écran ouvert)'; }, m.duration);
         mp3Ready.set(m.id, r); converting.delete(m.id);
         alertBox('Audio prêt : touchez « Envoyer l\'audio »', true);
       }catch(e){
@@ -357,7 +355,7 @@ function renderDetail(m){
     alertBox('Enregistré dans « Téléchargements ». Dans Gmail : trombone, « Joindre un fichier », puis Téléchargements.', true);
   }));
   A.append(audioBox);
-  if (!mp && !isM4a && !converting.has(m.id)) get('audio', m.id + '#mp3b').then(r => { if (r && r.blob){ mp3Ready.set(m.id, r); if (cur && cur.id === m.id) renderDetail(cur); } }).catch(()=>{});
+  if (!mp && !converting.has(m.id)) get('audio', m.id + '#mp3b').then(r => { if (r && r.blob){ mp3Ready.set(m.id, r); if (cur && cur.id === m.id) renderDetail(cur); } }).catch(()=>{});
   let armed = 0;
   const d = btn('Supprimer', async () => {
     if (Date.now() - armed > 4000){ armed = Date.now(); d.textContent = 'Confirmer la suppression'; return; }
@@ -440,6 +438,7 @@ const mp3Ready = new Map(), converting = new Set();
 async function shareFile(blob, fname, type, title){
   const t0 = (type || blob.type || 'application/octet-stream').split(';')[0];
   const cands = [[fname, t0]];
+  if (t0 === 'audio/mp4') cands.push([fname, 'audio/x-m4a']);
   if (t0 === 'audio/webm') cands.push([fname.replace(/\.\w+$/, '.weba'), 'audio/webm'], [fname, 'video/webm']);
   let f = new File([blob], fname, {type: t0});
   try{
@@ -454,50 +453,88 @@ async function shareFile(blob, fname, type, title){
   dl(f, fname); alertBox('Fichier enregistré dans « Téléchargements ». Dans Gmail, touchez le trombone puis « Joindre un fichier ».', true);
 }
 /* Conversion MP3 : dans un worker, avec reprise si l'application est fermée en cours de route */
-async function toMp3(id, blob, onProg){
+/* Découpe le fichier d'origine en morceaux décodables séparément (le navigateur refuse de
+   décoder d'un coup une réunion de plusieurs heures). WebM : en-tête + groupes de « clusters ».
+   MP4 fragmenté : en-tête (ftyp+moov) + groupes de fragments (moof+mdat). */
+async function audioPieces(blob, target){
+  const u8 = new Uint8Array(await blob.arrayBuffer());
+  const n = u8.length, pieces = [];
+  const isMp4 = n > 8 && String.fromCharCode(u8[4],u8[5],u8[6],u8[7]) === 'ftyp';
+  if (isMp4){
+    const dv = new DataView(u8.buffer); let off = 0, initEnd = 0; const frags = [];
+    while (off + 8 <= n){
+      let size = dv.getUint32(off); const type = String.fromCharCode(u8[off+4],u8[off+5],u8[off+6],u8[off+7]);
+      if (size === 1 && off + 16 <= n) size = Number(dv.getBigUint64(off + 8)); else if (size === 0) size = n - off;
+      if (size < 8) break;
+      if (type === 'moof') frags.push(off); else if (!frags.length) initEnd = off + size;
+      off += size;
+    }
+    if (!frags.length || !initEnd) return [blob];
+    const init = blob.slice(0, initEnd); let start = frags[0];
+    for (let i = 1; i <= frags.length; i++){
+      const end = i < frags.length ? frags[i] : n;
+      if (end - start >= target || i === frags.length){ pieces.push(new Blob([init, blob.slice(start, end)], {type: blob.type})); start = end; }
+    }
+    return pieces;
+  }
+  if (n > 4 && u8[0] === 0x1A && u8[1] === 0x45 && u8[2] === 0xDF && u8[3] === 0xA3){
+    const cl = []; // débuts de clusters (ID 1F 43 B6 75, suivi d'une taille puis d'un Timecode E7)
+    for (let i = 0; i + 6 < n; i++){
+      if (u8[i] === 0x1F && u8[i+1] === 0x43 && u8[i+2] === 0xB6 && u8[i+3] === 0x75){
+        const b0 = u8[i+4]; let len = 1; while (len <= 8 && !(b0 & (0x80 >> (len - 1)))) len++;
+        if (len <= 8 && u8[i + 4 + len] === 0xE7){ cl.push(i); }
+      }
+    }
+    if (cl.length < 2) return [blob];
+    const head = blob.slice(0, cl[0]); let start = cl[0];
+    for (let i = 1; i <= cl.length; i++){
+      const end = i < cl.length ? cl[i] : n;
+      if (end - start >= target || i === cl.length){ pieces.push(new Blob([head, blob.slice(start, end)], {type: blob.type})); start = end; }
+    }
+    return pieces;
+  }
+  return [blob];
+}
+async function toMp3(id, blob, onProg, durMs){
   const done = await get('audio', id + '#mp3b'); if (done && done.blob) return done;
   onProg(0);
+  const target = durMs > 0 ? Math.max(1e6, blob.size * 600000 / durMs) : 4e6; // ~10 min par morceau
+  const pieces = await audioPieces(blob, target);
   const AC = window.AudioContext || window.webkitAudioContext;
   let ctx; try{ ctx = new AC({sampleRate:16000}); }catch{ ctx = new AC(); }
-  let buf;
-  try{
-    let ab = await blob.arrayBuffer();
-    buf = await new Promise((res, rej) => { const pr = ctx.decodeAudioData(ab, res, rej); if (pr && pr.then) pr.then(res, rej); });
-    ab = null;
-  }catch(e){ throw new Error('lecture de l\'audio impossible : ' + (e && e.message || e)); }
-  finally{ try{ ctx.close(); }catch{} }
-  const src = buf.getChannelData(0), srcRate = buf.sampleRate, ratio = srcRate / 16000;
-  const OUT = 16000, len = src.length;
-  const CH = Math.round(srcRate * 300); // morceaux de 5 minutes
-  const empty = () => ({pos:0, rate:srcRate, cuts:[], blob:new Blob([], {type:'audio/mpeg'})});
+  const empty = () => ({piece:0, n:pieces.length, cuts:[], blob:new Blob([], {type:'audio/mpeg'})});
   let prog = (await get('audio', id + '#mp3bpart')) || empty();
-  if (prog.rate !== srcRate || prog.pos > len) prog = empty();
+  if (prog.n !== pieces.length || !(prog.piece >= 0)) prog = empty();
   let lock; try{ lock = await navigator.wakeLock.request('screen'); }catch{}
   const w = new Worker('mp3-worker.js?v=3');
   try{
-    w.postMessage({type:'start', rate: OUT, kbps: 24});
-    while (prog.pos < len){
-      const end = Math.min(len, prog.pos + CH);
+    w.postMessage({type:'start', rate: 16000, kbps: 24});
+    while (prog.piece < pieces.length){
+      let buf;
+      try{
+        const ab = await pieces[prog.piece].arrayBuffer();
+        buf = await new Promise((res, rej) => { const pr = ctx.decodeAudioData(ab, res, rej); if (pr && pr.then) pr.then(res, rej); });
+      }catch(e){ throw new Error('lecture de l\'audio impossible (morceau ' + (prog.piece + 1) + '/' + pieces.length + ')'); }
+      const src = buf.getChannelData(0), ratio = buf.sampleRate / 16000;
       let pcm;
-      if (ratio === 1) pcm = src.slice(prog.pos, end);
-      else { // rééchantillonnage simple vers 16 kHz (moyenne)
-        const n = Math.floor((end - prog.pos) / ratio); pcm = new Float32Array(n);
-        for (let i = 0; i < n; i++){ const a0 = prog.pos + Math.floor(i * ratio), a1 = Math.min(end, prog.pos + Math.floor((i + 1) * ratio)); let sum = 0; for (let k = a0; k < a1; k++) sum += src[k]; pcm[i] = a1 > a0 ? sum / (a1 - a0) : 0; }
-      }
+      if (ratio === 1) pcm = src.slice();
+      else { const k = Math.floor(src.length / ratio); pcm = new Float32Array(k);
+        for (let i = 0; i < k; i++){ const a0 = Math.floor(i * ratio), a1 = Math.min(src.length, Math.floor((i + 1) * ratio)); let sum = 0; for (let j = a0; j < a1; j++) sum += src[j]; pcm[i] = a1 > a0 ? sum / (a1 - a0) : 0; } }
+      buf = null;
       const part = await new Promise((res, rej) => {
         w.onmessage = e => e.data.type === 'error' ? rej(new Error(e.data.message)) : res(e.data);
         w.onerror = e => rej(new Error(e.message || 'erreur de conversion'));
-        w.postMessage({type:'data', pcm, end}, [pcm.buffer]);
+        w.postMessage({type:'data', pcm, end: 0}, [pcm.buffer]);
       });
-      prog = {pos: end, rate: srcRate, cuts: prog.cuts.concat(prog.blob.size), blob: new Blob([prog.blob, part.data], {type:'audio/mpeg'})};
-      onProg(Math.round(end / len * 100));
-      if (end < len) await put('audio', prog, id + '#mp3bpart').catch(()=>{});
+      prog = {piece: prog.piece + 1, n: pieces.length, cuts: prog.cuts.concat(prog.blob.size), blob: new Blob([prog.blob, part.data], {type:'audio/mpeg'})};
+      onProg(Math.round(prog.piece / pieces.length * 100));
+      if (prog.piece < pieces.length) await put('audio', prog, id + '#mp3bpart').catch(()=>{});
     }
     const r = {blob: prog.blob, cuts: prog.cuts};
     await put('audio', r, id + '#mp3b').catch(()=>{});
     await del('audio', id + '#mp3bpart').catch(()=>{});
     return r;
-  } finally { w.terminate(); try{ lock && lock.release(); }catch{} }
+  } finally { w.terminate(); try{ ctx.close(); }catch{} try{ lock && lock.release(); }catch{} }
 }
 /* découpe en morceaux de moins de 24 Mo, aux frontières des segments MP3 (chacun lisible seul) */
 function splitParts(r, max = 24e6){
